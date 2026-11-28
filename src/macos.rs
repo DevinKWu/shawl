@@ -5,10 +5,14 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    ffi::{CStr, OsStr},
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
+    ptr,
 };
 
 fn xml(value: &str) -> Result<String> {
@@ -186,25 +190,71 @@ fn ensure_label_available(label: &str, directories: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+fn account_home(uid: u32) -> Result<PathBuf> {
+    let mut entry = MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut found = ptr::null_mut();
+        // SAFETY: the passwd record, scratch buffer and result pointer are writable for this call.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE {
+            buffer.try_reserve(buffer.len())?;
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status).into());
+        }
+
+        // SAFETY: a non-null result points to the initialized record, whose strings borrow buffer.
+        let directory = unsafe {
+            found
+                .as_ref()
+                .filter(|entry| !entry.pw_dir.is_null())
+                .map(|entry| CStr::from_ptr(entry.pw_dir))
+        }
+        .ok_or("Unable to resolve the launchd account home directory")?;
+        let home = Path::new(OsStr::from_bytes(directory.to_bytes()));
+        if !home.is_absolute() {
+            return Err("The launchd account home directory must be absolute".into());
+        }
+        return Ok(home.to_path_buf());
+    }
+}
+
+fn launch_agent_home(uid: u32, home: Option<&OsStr>) -> Result<PathBuf> {
+    let home = home
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or("HOME must be set to an absolute path")?;
+    let account_home = fs::canonicalize(account_home(uid)?)?;
+    if fs::canonicalize(home).ok().as_ref() != Some(&account_home) {
+        return Err("HOME does not match the launchd account home directory".into());
+    }
+    Ok(account_home)
+}
+
 pub fn add_service(name: &str, cwd: Option<&str>, dependencies: &[String], opts: &CommonOpts) -> Result<()> {
     let scope = native::scope(opts)?;
     let label = label(name)?;
     let (domain, dir, log_dir) = match scope {
         Scope::User => {
-            let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-            if !home.is_absolute() {
-                return Err("HOME must be absolute".into());
-            }
+            let uid = native::current_uid()?;
+            let home = launch_agent_home(uid, std::env::var_os("HOME").as_deref())?;
             let log_dir = opts
                 .log_dir
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join("Library/Logs"));
-            (
-                format!("gui/{}", native::current_uid()?),
-                home.join("Library/LaunchAgents"),
-                Some(log_dir),
-            )
+            (format!("gui/{uid}"), home.join("Library/LaunchAgents"), Some(log_dir))
         }
         Scope::System(_) => ("system".to_string(), PathBuf::from("/Library/LaunchDaemons"), None),
     };
@@ -267,6 +317,25 @@ mod tests {
             command: vec!["/bin/sh".into(), "a b".into(), "a<&>\"'".into(), "".into()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn launch_agent_home_rejects_another_directory() {
+        let uid = native::current_uid().unwrap();
+        let home = account_home(uid).unwrap();
+        let expected = fs::canonicalize(&home).unwrap();
+        assert_eq!(launch_agent_home(uid, Some(home.as_os_str())).unwrap(), expected);
+
+        let other = if fs::canonicalize("/tmp").unwrap() == expected {
+            Path::new("/")
+        } else {
+            Path::new("/tmp")
+        };
+        let error = launch_agent_home(uid, Some(other.as_os_str())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "HOME does not match the launchd account home directory"
+        );
     }
 
     #[test]

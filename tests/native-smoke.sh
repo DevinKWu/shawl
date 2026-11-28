@@ -57,7 +57,7 @@ case $os in
         target=$domain/$label
         start=("${admin[@]}" /bin/launchctl bootstrap "$domain" "$definition")
         stop=("${admin[@]}" /bin/launchctl bootout "$target")
-        inspect=("${admin[@]}" /bin/launchctl print "$target")
+        inspect=("${admin[@]}" /usr/bin/env LC_ALL=C /bin/launchctl print "$target")
         ;;
     *) echo 'Requires Linux/systemd or macOS/launchd' >&2; exit 2 ;;
 esac
@@ -66,6 +66,15 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/shawl-smoke.XXXXXX")
 work=$(cd "$work" && pwd -P)
 registered=0
 stopped=0
+launchd_job_absent() {
+    [[ $os == Darwin ]] || return 1
+    local output
+    if output=$("${inspect[@]}" 2>&1); then
+        return 1
+    fi
+    [[ $output == *"Could not find service \"$label\" in domain for "* ]]
+}
+
 cleanup() {
     local result=$?
     trap - EXIT
@@ -74,9 +83,8 @@ cleanup() {
         "${inspect[@]}" >&2
     fi
     if (( registered )); then
-        # Test never enables a systemd service. Do not delete the fixture
-        # when we cannot establish that the native manager stopped the job.
-        if (( ! stopped )) && ! "${stop[@]}"; then
+        # Preserve the fixture when the job might still be loaded.
+        if (( ! stopped )) && ! "${stop[@]}" && ! launchd_job_absent; then
             echo "Cleanup failed to stop/unload $target; leaving definition and fixture at $work" >&2
             exit 1
         fi

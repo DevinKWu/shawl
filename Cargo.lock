@@ -488,6 +488,7 @@ dependencies = [
  "ctrlc",
  "dunce",
  "flexi_logger",
+ "libc",
  "log",
  "regex",
  "speculate",
