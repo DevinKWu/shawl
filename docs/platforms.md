@@ -75,7 +75,8 @@ To prevent automatic loading, unload and remove only the generated plist,
 or explicitly disable the job with the native manager. To start again after
 bootout, bootstrap its file. Kickstart -k restarts a loaded job.
 Registration checks the domain, loaded label, and existing plist labels in
-the standard directories for the selected domain. If an existing plist cannot
+the standard directories for the selected domain. Well-formed plists without a
+Label (such as macOS jetsam properties) are not jobs and are skipped. If an existing plist cannot
 be inspected, registration fails rather than risking a duplicate label.
 The generated plist is validated with plutil before atomic publication. Jobs
 outside standard directories are not scanned; administrators must avoid collisions.

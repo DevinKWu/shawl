@@ -160,6 +160,16 @@ fn render_plist(
     Ok(out)
 }
 
+fn plutil_lint(path: &Path) -> Result<bool> {
+    Ok(Command::new("/usr/bin/plutil")
+        .arg("-lint")
+        .arg("--")
+        .arg(path)
+        .output()?
+        .status
+        .success())
+}
+
 // A job may exist on disk without being loaded. Refuse label collisions
 // in the standard directories for the selected launchd domain.
 fn ensure_label_available(label: &str, directories: &[&Path]) -> Result<()> {
@@ -179,6 +189,13 @@ fn ensure_label_available(label: &str, directories: &[&Path]) -> Result<()> {
                 .arg(&path)
                 .output()?;
             if !output.status.success() {
+                // Not every plist in these directories is a launchd job; for example,
+                // macOS keeps com.apple.jetsamproperties.*.plist in LaunchDaemons.
+                // A well-formed plist without a string Label cannot claim our label.
+                // Anything that is unreadable or malformed still blocks registration.
+                if plutil_lint(&path)? {
+                    continue;
+                }
                 return Err(format!("Unable to inspect existing launchd plist: {}", path.display()).into());
             }
             if String::from_utf8(output.stdout)?.trim_end_matches('\n') == label {
@@ -258,12 +275,7 @@ pub fn add_service(name: &str, cwd: Option<&str>, dependencies: &[String], opts:
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{label}.plist"));
     native::write_new_checked(&path, &plist, |staged| {
-        let output = Command::new("/usr/bin/plutil")
-            .arg("-lint")
-            .arg("--")
-            .arg(staged)
-            .output()?;
-        if !output.status.success() {
+        if !plutil_lint(staged)? {
             return Err("plutil validation failed; plist was not published".into());
         }
         Ok(())
@@ -395,10 +407,20 @@ mod tests {
         options.no_log = true;
         let plist = render_plist("test", None, &[], &options, Scope::User, None).unwrap();
         native::write_new(&path, &plist).unwrap();
+        // A valid plist that is not a launchd job, like com.apple.jetsamproperties.*.plist.
+        fs::write(
+            dir.join("not-a-job.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>Other</key><integer>1</integer></dict></plist>\n",
+        )
+        .unwrap();
         let duplicate = ensure_label_available("org.shawl.test", &[&dir]);
         let distinct = ensure_label_available("org.shawl.other", &[&dir]);
+        // A malformed plist still blocks registration because it cannot be inspected.
+        fs::write(dir.join("malformed.plist"), "not a property list").unwrap();
+        let malformed = ensure_label_available("org.shawl.other", &[&dir]);
         fs::remove_dir_all(&dir).unwrap();
         assert!(duplicate.is_err());
-        assert!(distinct.is_ok());
+        assert!(distinct.is_ok(), "{distinct:?}");
+        assert!(malformed.is_err());
     }
 }

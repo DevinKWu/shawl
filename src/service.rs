@@ -503,8 +503,23 @@ speculate::speculate! {
         }
 
         it "kills child and grandchild processes when job is dropped" {
-            use std::{thread, time::Duration};
+            use std::{thread, time::{Duration, Instant}};
             use sysinfo::{System, Pid};
+
+            // PowerShell startup time varies widely, especially on hosted CI
+            // runners, so poll for each state instead of using a fixed sleep.
+            fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if done() {
+                        return true;
+                    }
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
 
             let job = ProcessJob::create_kill_on_close().unwrap();
 
@@ -520,19 +535,25 @@ speculate::speculate! {
 
             let parent_pid = child.id();
 
-            // Let grandchildren spawn
-            thread::sleep(Duration::from_millis(300));
-
             let mut system = System::new_all();
-            system.refresh_all();
 
             // Find grandchildren (children of the parent PID)
-            let grandchildren: Vec<u32> = system
-                .processes()
-                .iter()
-                .filter(|(_, p)| p.parent() == Some(Pid::from_u32(parent_pid)))
-                .map(|(pid, _)| pid.as_u32())
-                .collect();
+            let mut grandchildren: Vec<u32> = vec![];
+            wait_until(Duration::from_secs(30), || {
+                system.refresh_all();
+                grandchildren = system
+                    .processes()
+                    .iter()
+                    // Ignore conhost.exe, which Windows attaches to console processes
+                    // immediately; only the PowerShell grandchild exercises the job.
+                    .filter(|(_, p)| {
+                        p.parent() == Some(Pid::from_u32(parent_pid))
+                            && p.name().eq_ignore_ascii_case("powershell.exe")
+                    })
+                    .map(|(pid, _)| pid.as_u32())
+                    .collect();
+                !grandchildren.is_empty()
+            });
 
             assert!(
                 !grandchildren.is_empty(),
@@ -542,8 +563,12 @@ speculate::speculate! {
             // Drop job -> kill whole tree
             drop(job);
 
-            thread::sleep(Duration::from_millis(300));
-            system.refresh_all();
+            // Wait for termination; the assertions below report what survived.
+            wait_until(Duration::from_secs(10), || {
+                system.refresh_all();
+                child.try_wait().is_ok_and(|status| status.is_some())
+                    && grandchildren.iter().all(|pid| system.process(Pid::from_u32(*pid)).is_none())
+            });
 
             // Parent should be dead
             assert!(child.try_wait().expect("Failed to poll parent process status").is_some(), "Parent should be terminated");
