@@ -5,14 +5,11 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    ffi::{CStr, OsStr},
+    ffi::OsStr,
     fs,
-    io::{self, ErrorKind},
-    mem::MaybeUninit,
-    os::unix::ffi::OsStrExt,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    ptr,
 };
 
 fn xml(value: &str) -> Result<String> {
@@ -39,9 +36,11 @@ fn label(name: &str) -> Result<String> {
     Ok(format!("org.shawl.{name}"))
 }
 
-fn seconds(ms: u64) -> Result<u64> {
+// launchd only accepts whole seconds; zero would mean "no timeout" or
+// "no throttling", which is not what the millisecond options ask for.
+fn seconds(ms: u64, option: &str) -> Result<u64> {
     if ms == 0 {
-        return Err("launchd timeout and throttle intervals must be positive".into());
+        return Err(format!("{option} must be at least 1 ms on macOS (launchd uses whole seconds, rounded up)").into());
     }
     Ok(ms.div_ceil(1000))
 }
@@ -96,12 +95,12 @@ fn render_plist(
     });
     out.push_str(&format!(
         "  <key>ExitTimeOut</key><integer>{}</integer>\n",
-        seconds(opts.stop_timeout.unwrap_or(3000))?
+        seconds(opts.stop_timeout.unwrap_or(3000), "--stop-timeout")?
     ));
     if let Some(delay) = opts.restart_delay {
         out.push_str(&format!(
             "  <key>ThrottleInterval</key><integer>{}</integer>\n",
-            seconds(delay)?
+            seconds(delay, "--restart-delay")?
         ));
     }
     if let Scope::System(user) = scope {
@@ -191,43 +190,11 @@ fn ensure_label_available(label: &str, directories: &[&Path]) -> Result<()> {
 }
 
 fn account_home(uid: u32) -> Result<PathBuf> {
-    let mut entry = MaybeUninit::<libc::passwd>::uninit();
-    let mut buffer = vec![0u8; 1024];
-    loop {
-        let mut found = ptr::null_mut();
-        // SAFETY: the passwd record, scratch buffer and result pointer are writable for this call.
-        let status = unsafe {
-            libc::getpwuid_r(
-                uid,
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        if status == libc::ERANGE {
-            buffer.try_reserve(buffer.len())?;
-            buffer.resize(buffer.len() * 2, 0);
-            continue;
-        }
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status).into());
-        }
-
-        // SAFETY: a non-null result points to the initialized record, whose strings borrow buffer.
-        let directory = unsafe {
-            found
-                .as_ref()
-                .filter(|entry| !entry.pw_dir.is_null())
-                .map(|entry| CStr::from_ptr(entry.pw_dir))
-        }
-        .ok_or("Unable to resolve the launchd account home directory")?;
-        let home = Path::new(OsStr::from_bytes(directory.to_bytes()));
-        if !home.is_absolute() {
-            return Err("The launchd account home directory must be absolute".into());
-        }
-        return Ok(home.to_path_buf());
+    let home = native::account_home(uid)?.ok_or("Unable to resolve the launchd account home directory")?;
+    if !home.is_absolute() {
+        return Err("The launchd account home directory must be absolute".into());
     }
+    Ok(home)
 }
 
 fn launch_agent_home(uid: u32, home: Option<&OsStr>) -> Result<PathBuf> {
@@ -247,7 +214,7 @@ pub fn add_service(name: &str, cwd: Option<&str>, dependencies: &[String], opts:
     let label = label(name)?;
     let (domain, dir, log_dir) = match scope {
         Scope::User => {
-            let uid = native::current_uid()?;
+            let uid = native::current_uid();
             let home = launch_agent_home(uid, std::env::var_os("HOME").as_deref())?;
             let log_dir = opts
                 .log_dir
@@ -321,7 +288,7 @@ mod tests {
 
     #[test]
     fn launch_agent_home_rejects_another_directory() {
-        let uid = native::current_uid().unwrap();
+        let uid = native::current_uid();
         let home = account_home(uid).unwrap();
         let expected = fs::canonicalize(&home).unwrap();
         assert_eq!(launch_agent_home(uid, Some(home.as_os_str())).unwrap(), expected);
@@ -373,6 +340,14 @@ mod tests {
         assert!(plist.contains("<key>ExitTimeOut</key><integer>2</integer>"));
         assert!(plist.contains("<key>ThrottleInterval</key><integer>1</integer>"));
         assert!(plist.contains("<key>StandardOutPath</key><string>/dev/null</string>"));
+
+        options.restart_delay = Some(0);
+        let error = render_plist("test", None, &[], &options, Scope::System("app"), None).unwrap_err();
+        assert!(error.to_string().starts_with("--restart-delay must be at least 1 ms"));
+        options.restart_delay = None;
+        options.stop_timeout = Some(0);
+        let error = render_plist("test", None, &[], &options, Scope::System("app"), None).unwrap_err();
+        assert!(error.to_string().starts_with("--stop-timeout must be at least 1 ms"));
     }
 
     #[test]

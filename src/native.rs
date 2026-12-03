@@ -1,17 +1,20 @@
 //! Small shared helpers for native Unix service registration.
 use crate::cli::CommonOpts;
 use std::{
+    ffi::CString,
     fs::{self, DirBuilder, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    process::Command,
+    ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(any(target_os = "macos", test))]
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope<'a> {
     User,
     System(&'a str),
@@ -20,36 +23,91 @@ pub enum Scope<'a> {
 fn valid_user(name: &str) -> bool {
     let mut bytes = name.bytes();
     matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn uid_for(user: Option<&str>) -> Result<u32> {
-    // Do not search PATH when a system service is being registered as root.
-    let mut command = Command::new("/usr/bin/id");
-    command.arg("-u");
-    if let Some(user) = user {
-        command.arg(user);
+/// Run a reentrant passwd lookup and read the record while its strings,
+/// which borrow the scratch buffer, are still valid.
+fn with_passwd<T>(
+    mut lookup: impl FnMut(&mut libc::passwd, &mut [u8], &mut *mut libc::passwd) -> libc::c_int,
+    read: impl FnOnce(&libc::passwd) -> Result<T>,
+) -> Result<Option<T>> {
+    const MAX_BUFFER: usize = 1 << 20;
+    // SAFETY: passwd is a plain C struct; all-zero (null pointers) is a valid value.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut found = ptr::null_mut();
+        let status = lookup(&mut entry, &mut buffer, &mut found);
+        if status == libc::ERANGE && buffer.len() < MAX_BUFFER {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        // Some NSS backends report a missing account as an error instead of a null result.
+        if matches!(status, libc::ENOENT | libc::ESRCH) {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status).into());
+        }
+        if found.is_null() {
+            return Ok(None);
+        }
+        return read(&entry).map(Some);
     }
-    let result = command.output()?;
-    if !result.status.success() {
-        return Err("Unable to resolve account UID".into());
-    }
-    Ok(String::from_utf8(result.stdout)?.trim().parse()?)
 }
 
-pub fn current_uid() -> Result<u32> {
-    uid_for(None)
+/// Resolve an account name to its UID without spawning external programs.
+pub fn account_uid(name: &str) -> Result<Option<u32>> {
+    let name = CString::new(name)?;
+    with_passwd(
+        // SAFETY: every pointer refers to live, writable memory for the duration of the call.
+        |entry, buffer, found| unsafe {
+            libc::getpwnam_r(name.as_ptr(), entry, buffer.as_mut_ptr().cast(), buffer.len(), found)
+        },
+        |entry| Ok(entry.pw_uid),
+    )
+}
+
+/// Resolve the home directory recorded for a UID in the account database.
+#[cfg(any(target_os = "macos", test))]
+pub fn account_home(uid: u32) -> Result<Option<PathBuf>> {
+    with_passwd(
+        // SAFETY: every pointer refers to live, writable memory for the duration of the call.
+        |entry, buffer, found| unsafe { libc::getpwuid_r(uid, entry, buffer.as_mut_ptr().cast(), buffer.len(), found) },
+        |entry| {
+            if entry.pw_dir.is_null() {
+                return Err("The account has no home directory".into());
+            }
+            // SAFETY: a non-null pw_dir is a NUL-terminated string inside the live buffer.
+            let directory = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+            Ok(PathBuf::from(OsStr::from_bytes(directory.to_bytes())))
+        },
+    )
+}
+
+pub fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 pub fn scope(opts: &CommonOpts) -> Result<Scope<'_>> {
-    let uid = current_uid()?;
-    match (opts.system, opts.service_user.as_deref()) {
+    scope_for(current_uid(), opts.system, opts.service_user.as_deref(), account_uid)
+}
+
+fn scope_for<'a>(
+    uid: u32,
+    system: bool,
+    service_user: Option<&'a str>,
+    resolve: impl FnOnce(&str) -> Result<Option<u32>>,
+) -> Result<Scope<'a>> {
+    match (system, service_user) {
         (false, None) if uid != 0 => Ok(Scope::User),
         (false, None) => {
             Err("Do not register user services as root; use --system --service-user ACCOUNT for system services".into())
         }
         (true, Some(user)) if uid == 0 => {
-            if !valid_user(user) || uid_for(Some(user))? == 0 {
+            if !valid_user(user) || !matches!(resolve(user)?, Some(service_uid) if service_uid != 0) {
                 return Err("System services require an existing non-root account name".into());
             }
             Ok(Scope::System(user))
@@ -137,12 +195,41 @@ mod tests {
 
     #[test]
     fn validates_user_names() {
-        for name in ["app", "_service", "app-2"] {
+        for name in ["app", "_service", "app-2", "john.smith"] {
             assert!(valid_user(name));
         }
-        for name in ["", "-u", "0", "a\nUser=root", "a:b", "../root"] {
+        for name in ["", "-u", "0", ".hidden", "a\nUser=root", "a:b", "../root", "a/b"] {
             assert!(!valid_user(name));
         }
+    }
+
+    #[test]
+    fn resolves_scope_from_uid_and_account() {
+        fn unused(_: &str) -> Result<Option<u32>> {
+            panic!("account lookup is not expected")
+        }
+        assert_eq!(scope_for(1000, false, None, unused).unwrap(), Scope::User);
+        assert!(scope_for(0, false, None, unused).is_err());
+        assert!(scope_for(1000, true, Some("app"), unused).is_err());
+        assert!(scope_for(0, true, Some("../root"), unused).is_err());
+        assert_eq!(
+            scope_for(0, true, Some("app"), |_| Ok(Some(1001))).unwrap(),
+            Scope::System("app")
+        );
+        assert!(scope_for(0, true, Some("toor"), |_| Ok(Some(0))).is_err());
+        assert!(scope_for(0, true, Some("missing"), |_| Ok(None)).is_err());
+    }
+
+    #[test]
+    fn looks_up_accounts_without_external_programs() {
+        assert_eq!(account_uid("root").unwrap(), Some(0));
+        assert_eq!(account_uid("shawl-no-such-account").unwrap(), None);
+        assert!(account_uid("bad\0name").is_err());
+        assert!(
+            account_home(current_uid())
+                .unwrap()
+                .is_some_and(|home| home.is_absolute())
+        );
     }
 
     #[test]

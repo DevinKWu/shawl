@@ -127,13 +127,20 @@ fn unit_dir(scope: Scope<'_>) -> Result<PathBuf> {
     Ok(base.join("systemd/user"))
 }
 
-fn systemctl(scope: Scope<'_>) -> Command {
-    // Use a system-installed binary, particularly when invoked as root.
-    let mut command = Command::new(if Path::new("/usr/bin/systemctl").is_file() {
-        "/usr/bin/systemctl"
-    } else {
-        "/bin/systemctl"
-    });
+// Trusted system locations only; PATH is never searched, particularly as root.
+// The last entry covers NixOS, which has no /usr/bin/systemctl.
+const SYSTEMCTL_PATHS: [&str; 3] = [
+    "/usr/bin/systemctl",
+    "/bin/systemctl",
+    "/run/current-system/sw/bin/systemctl",
+];
+
+fn systemctl(scope: Scope<'_>) -> Result<Command> {
+    let program = SYSTEMCTL_PATHS
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .ok_or("systemctl was not found in a trusted system directory")?;
+    let mut command = Command::new(program);
     if matches!(scope, Scope::System(_)) {
         // Do not allow inherited bus or unit-path overrides for privileged registration.
         command.env_clear();
@@ -142,11 +149,11 @@ fn systemctl(scope: Scope<'_>) -> Command {
         Scope::User => "--user",
         Scope::System(_) => "--system",
     });
-    command
+    Ok(command)
 }
 
 fn reload(scope: Scope<'_>) -> Result<()> {
-    let status = systemctl(scope).arg("daemon-reload").status()?;
+    let status = systemctl(scope)?.arg("daemon-reload").status()?;
     if !status.success() {
         return Err(format!("systemctl daemon-reload failed: {status}").into());
     }
@@ -156,9 +163,14 @@ fn reload(scope: Scope<'_>) -> Result<()> {
 pub fn add_service(name: &str, cwd: Option<&str>, dependencies: &[String], opts: &CommonOpts) -> Result<()> {
     let scope = native::scope(opts)?;
     let unit = render_unit(name, cwd, dependencies, opts, scope)?;
+    if opts.kill_process_tree {
+        eprintln!(
+            "Note: systemd always stops the service's whole control group; --kill-process-tree has no additional effect."
+        );
+    }
     let filename = format!("{name}.service");
     // Check the manager as well as the target file; never overwrite an existing service.
-    let existing = systemctl(scope)
+    let existing = systemctl(scope)?
         .args(["show", "--property=LoadState", "--value", "--", &filename])
         .output()?;
     if String::from_utf8_lossy(&existing.stdout).trim() != "not-found" {
@@ -179,7 +191,7 @@ pub fn add_service(name: &str, cwd: Option<&str>, dependencies: &[String], opts:
     // Confirm the manager really loaded our file instead of reporting success
     // for a missing or shadowed unit.
     let verification = (|| -> Result<()> {
-        let output = systemctl(scope)
+        let output = systemctl(scope)?
             .args(["show", "--property=LoadState,FragmentPath,Type,User", "--", &filename])
             .output()?;
         if !output.status.success() {

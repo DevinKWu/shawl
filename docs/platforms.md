@@ -30,7 +30,9 @@ sudo journalctl -u my-app.service
 sudo systemctl disable --now my-app.service
 ```
 
-Use an active systemd 240 or newer manager with `Type=exec` support. User units are installed under
+Use an active systemd 240 or newer manager with `Type=exec` support. Shawl runs
+`systemctl` from `/usr/bin`, `/bin` or `/run/current-system/sw/bin` (NixOS) and
+never searches `PATH`. User units are installed under
 `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`); system
 units under `/etc/systemd/system`. Shawl refuses existing units, reloads
 the manager, verifies the loaded fragment, service type and (for system services)
@@ -89,9 +91,9 @@ remove staging files. Filesystems must support hard links.
 | --system --service-user | root registration; non-root service | root registration; non-root service |
 | --restart / --no-restart | Restart=always/no | KeepAlive=true/false |
 | default restart | on-failure, systemd signal classification | KeepAlive SuccessfulExit=false |
-| --restart-delay | RestartSec in ms | ThrottleInterval in seconds, rounds up; not exact delay |
-| --stop-timeout | positive ms; SIGINT then kill | positive ms rounded up; SIGTERM then kill |
-| --kill-process-tree | native cgroup cleanup always | rejected; launchd default process-group cleanup is not full tree tracking |
+| --restart-delay | RestartSec in ms | at least 1 ms; ThrottleInterval in seconds, rounds up; not exact delay |
+| --stop-timeout | positive ms; SIGINT then kill | at least 1 ms, rounded up to seconds; SIGTERM then kill |
+| --kill-process-tree | accepted with a note; native cgroup cleanup always | rejected; launchd default process-group cleanup is not full tree tracking |
 | --no-log / --no-log-cmd | discard stdout/stderr | discard stdout/stderr |
 | --log-dir | rejected; journal | existing user log directory; default ~/Library/Logs |
 | custom filenames/rotation | rejected | rejected |
@@ -100,7 +102,8 @@ macOS logs are plain stdout/stderr files without Shawl rotation, so configure
 retention externally. Restart behavior follows each manager's throttling,
 signal handling and rate limits. Programs should stay in the foreground.
 Other unsupported options: exit-code lists, dependencies, pass-start-args,
-PATH append/prepend, priority and interactive mode. Unsupported options fail
+PATH append/prepend, priority and interactive mode. They are hidden from
+Unix `--help` output but still parsed, so unsupported options fail
 explicitly. No shell is implicitly invoked. Control characters are rejected.
 The `shawl run` subcommand is Windows-only; use native commands elsewhere.
 

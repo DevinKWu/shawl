@@ -157,8 +157,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// Report errors with Display formatting; returning them from main would
+// print their Debug form, e.g. `Error: "message"` with quotes.
+#[cfg(not(windows))]
+fn main() {
+    if let Err(error) = run_native() {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn run_native() -> Result<(), Box<dyn std::error::Error>> {
     match evaluate_cli().sub {
         Subcommand::Add {
             name,
@@ -173,7 +183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "macos")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn run_native() -> Result<(), Box<dyn std::error::Error>> {
     match evaluate_cli().sub {
         Subcommand::Add {
             name,
@@ -186,7 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn run_native() -> Result<(), Box<dyn std::error::Error>> {
     match evaluate_cli().sub {
         Subcommand::Add { .. } | Subcommand::Run { .. } => {
             Err("Native service registration is not implemented on this platform yet.".into())
