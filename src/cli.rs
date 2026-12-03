@@ -5,12 +5,26 @@ pub fn evaluate_cli() -> Cli {
 }
 
 fn parse_canonical_path(path: &str) -> Result<String, std::io::Error> {
-    Ok(std::fs::canonicalize(path)?.to_string_lossy().to_string())
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    return Ok(canonical.to_string_lossy().into_owned());
+    #[cfg(not(windows))]
+    canonical
+        .into_os_string()
+        .into_string()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Canonical path is not valid UTF-8"))
 }
 
+#[cfg(windows)]
 fn parse_ensured_directory(path: &str) -> Result<String, std::io::Error> {
     std::fs::create_dir_all(path)?;
     Ok(std::fs::canonicalize(path)?.to_string_lossy().to_string())
+}
+
+#[cfg(not(windows))]
+fn parse_ensured_directory(path: &str) -> Result<String, std::io::Error> {
+    // Unsupported logging options must not create directories on Unix.
+    parse_canonical_path(path)
 }
 
 macro_rules! possible_values {
@@ -53,6 +67,7 @@ impl Priority {
 }
 
 impl Priority {
+    #[cfg(windows)]
     pub fn to_cli(self) -> String {
         match self {
             Self::Realtime => "realtime",
@@ -65,6 +80,7 @@ impl Priority {
         .to_string()
     }
 
+    #[cfg(windows)]
     pub fn to_windows(self) -> windows::Win32::System::Threading::PROCESS_CREATION_FLAGS {
         match self {
             Self::Realtime => windows::Win32::System::Threading::REALTIME_PRIORITY_CLASS,
@@ -101,6 +117,7 @@ pub enum LogRotation {
 }
 
 impl LogRotation {
+    #[cfg(windows)]
     pub fn to_cli(self) -> String {
         match self {
             LogRotation::Bytes(bytes) => format!("bytes={}", bytes),
@@ -168,6 +185,7 @@ pub struct CommonOpts {
         number_of_values = 1,
         allow_hyphen_values(true)
     )]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub pass: Option<Vec<i32>>,
 
     /// Always restart the command regardless of the exit code
@@ -199,6 +217,7 @@ pub struct CommonOpts {
         number_of_values = 1,
         allow_hyphen_values(true)
     )]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub restart_if: Vec<i32>,
 
     /// Restart the command if the exit code is not one of these (comma-separated)
@@ -212,6 +231,7 @@ pub struct CommonOpts {
         number_of_values = 1,
         allow_hyphen_values(true)
     )]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub restart_if_not: Vec<i32>,
 
     /// How long to wait before restarting the wrapped process
@@ -231,8 +251,16 @@ pub struct CommonOpts {
     #[clap(long)]
     pub no_log_cmd: bool,
 
-    /// Write log file to a custom directory. This directory will be created if it doesn't exist.
+    #[cfg_attr(
+        windows,
+        doc = "Write log file to a custom directory. This directory will be created if it doesn't exist."
+    )]
+    #[cfg_attr(
+        not(windows),
+        doc = "Write command logs to an existing directory (macOS user services only)"
+    )]
     #[clap(long, value_name = "path", value_parser = parse_ensured_directory)]
+    #[cfg_attr(target_os = "linux", clap(hide = true))]
     pub log_dir: Option<String>,
 
     /// Use a different name for the main log file.
@@ -240,6 +268,7 @@ pub struct CommonOpts {
     /// For example, `--log-as shawl` would result in a log file named `shawl_rCURRENT.log`
     /// instead of the normal `shawl_for_<name>_rCURRENT.log` pattern.
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub log_as: Option<String>,
 
     /// Use a separate log file for the wrapped command's stdout and stderr.
@@ -247,20 +276,24 @@ pub struct CommonOpts {
     /// For example, `--log-cmd-as foo` would result in a log file named `foo_rCURRENT.log`.
     /// The output will be logged as-is without any additional log template.
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub log_cmd_as: Option<String>,
 
     /// Threshold for rotating log files. Valid options:
     /// `daily`, `hourly`, `bytes=n` (every N bytes)
     /// [default: bytes=2097152]
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub log_rotate: Option<LogRotation>,
 
     /// How many old log files to retain [default: 2]
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub log_retain: Option<usize>,
 
     /// Append the service start arguments to the command
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub pass_start_args: bool,
 
     /// Additional environment variable in the format 'KEY=value' (repeatable)
@@ -269,26 +302,47 @@ pub struct CommonOpts {
 
     /// Additional directory to append to the PATH environment variable (repeatable)
     #[clap(long, number_of_values = 1, value_parser = parse_canonical_path)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub path: Vec<String>,
 
     /// Additional directory to prepend to the PATH environment variable (repeatable)
     #[clap(long, value_name = "path", number_of_values = 1, value_parser = parse_canonical_path)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub path_prepend: Vec<String>,
 
     /// Process priority of the command to run as a service
     #[clap(long, value_parser = possible_values!(Priority, ALL))]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub priority: Option<Priority>,
 
-    /// Kill the entire process tree when the service stops.
-    /// Uses a Windows Job Object to track and terminate all child processes automatically.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        doc = "Kill the entire process tree when the service stops.\nUses a Windows Job Object to track and terminate all child processes automatically."
+    )]
+    #[cfg_attr(
+        target_os = "linux",
+        doc = "Accepted for compatibility; systemd always stops the service's whole control group"
+    )]
     #[clap(long)]
+    #[cfg_attr(not(any(windows, target_os = "linux")), clap(hide = true))]
     pub kill_process_tree: bool,
 
     /// Abort if ctrl-C or ctrl-break is received unexpectedly.
     /// Use this option if you're running Shawl from a terminal and want it to respect ctrl-C,
     /// or if you want the wrapped command to be able to send a ctrl-C event that stops Shawl.
     #[clap(long)]
+    #[cfg_attr(not(windows), clap(hide = true))]
     pub interactive: bool,
+
+    /// Register a system service instead of a user service (requires root)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[clap(long, requires = "service_user")]
+    pub system: bool,
+
+    /// Non-root account for a system service
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[clap(long, requires = "system")]
+    pub service_user: Option<String>,
 
     /// Command to run as a service
     #[clap(required(true), last(true))]
@@ -309,6 +363,7 @@ pub enum Subcommand {
 
         /// Other services that must be started first (comma-separated)
         #[clap(long, value_delimiter = ',')]
+        #[cfg_attr(not(windows), clap(hide = true))]
         dependencies: Vec<String>,
 
         /// Name of the service to create
@@ -316,6 +371,7 @@ pub enum Subcommand {
         name: String,
     },
     #[clap(about = "Run a command as a service; only works when launched by the Windows service manager")]
+    #[cfg_attr(not(windows), clap(hide = true))]
     Run {
         #[clap(flatten)]
         common: CommonOpts,
@@ -334,12 +390,13 @@ pub enum Subcommand {
 #[clap(
     name = "shawl",
     version,
-    about = "Wrap arbitrary commands as Windows services",
     max_term_width = 100,
     subcommand_negates_reqs = true,
     next_line_help = true,
     styles = styles()
 )]
+#[cfg_attr(windows, clap(about = "Wrap arbitrary commands as Windows services"))]
+#[cfg_attr(not(windows), clap(about = "Register arbitrary commands as native services"))]
 pub struct Cli {
     #[clap(subcommand)]
     pub sub: Subcommand,
@@ -365,7 +422,7 @@ speculate::speculate! {
     }
 
     fn p(path: &str) -> String {
-        std::fs::canonicalize(&path).unwrap().to_string_lossy().to_string()
+        std::fs::canonicalize(path).unwrap().to_string_lossy().to_string()
     }
 
     describe "run subcommand" {
@@ -1110,5 +1167,66 @@ speculate::speculate! {
                 },
             );
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod native_cli_tests {
+    use super::*;
+
+    #[test]
+    fn system_scope_requires_explicit_account() {
+        let parsed = Cli::try_parse_from([
+            "shawl",
+            "add",
+            "--name",
+            "app",
+            "--system",
+            "--service-user",
+            "appuser",
+            "--",
+            "/bin/sh",
+        ])
+        .unwrap();
+        match parsed.sub {
+            Subcommand::Add { common, .. } => {
+                assert!(common.system);
+                assert_eq!(common.service_user.as_deref(), Some("appuser"));
+            }
+            _ => panic!("expected add"),
+        }
+        for flag in [vec!["--system"], vec!["--service-user", "appuser"]] {
+            let mut args = vec!["shawl", "add", "--name", "app"];
+            args.extend(flag);
+            args.extend(["--", "/bin/sh"]);
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap_err().kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
+    }
+
+    #[test]
+    fn help_hides_windows_only_options() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let top = command.render_long_help().to_string();
+        assert!(top.lines().any(|line| line.trim_start().starts_with("add")), "{top}");
+        assert!(!top.lines().any(|line| line.trim_start().starts_with("run")), "{top}");
+        let add = command
+            .find_subcommand_mut("add")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for hidden in ["--priority", "--log-rotate", "--pass-start-args", "--dependencies"] {
+            assert!(!add.contains(hidden), "{hidden} is shown:\n{add}");
+        }
+        for shown in ["--system", "--service-user", "--env", "--restart-delay"] {
+            assert!(add.contains(shown), "{shown} is missing:\n{add}");
+        }
+        assert_eq!(add.contains("--log-dir"), cfg!(target_os = "macos"));
+        assert_eq!(add.contains("--kill-process-tree"), cfg!(target_os = "linux"));
+        // Hidden options are still parsed so they can be rejected explicitly.
+        assert!(Cli::try_parse_from(["shawl", "add", "--name", "app", "--priority", "high", "--", "/bin/sh"]).is_ok());
     }
 }
